@@ -16,6 +16,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'beads-list)
 
 (defvar beads-autoupdate-enable)
@@ -709,6 +710,145 @@
         (beads-type-glyph nil))
     (should (null (get-text-property 0 'face
                     (beads--format-type '((issue_type . "my-custom-type"))))))))
+
+;;; Text scaling
+
+(defun beads-list-test--stops (object)
+  "Return the :align-to values of the display specs in OBJECT, in order.
+OBJECT is a string, or nil for the current buffer."
+  (let ((end (if object (length object) (point-max))))
+    (cl-loop for pos = (if object 0 (point-min))
+             then (next-single-property-change pos 'display object end)
+             while (< pos end)
+             for spec = (get-text-property pos 'display object)
+             when (eq (car-safe spec) 'space)
+             collect (plist-get (cdr spec) :align-to))))
+
+(defun beads-list-test--spaced (&rest stops)
+  "Return a string of cells separated by spaces aligned to STOPS."
+  (mapconcat (lambda (stop)
+               (concat "cell"
+                       (propertize " " 'display `(space :align-to ,stop))))
+             stops ""))
+
+(defun beads-list-test--scale-expected (stops ratio)
+  "Return STOPS, as `beads-list-test--stops' returns them, scaled by RATIO.
+Only the column of a header stop `(+ OFFSET N)' is scaled."
+  (mapcar (lambda (stop)
+            (if (numberp stop)
+                (* stop ratio)
+              `(+ ,(nth 1 stop) ,(* (nth 2 stop) ratio))))
+          stops))
+
+(ert-deftest beads-list-test-scale-row-stops ()
+  "Scaling multiplies a row's column stops by the ratio."
+  (let ((s (beads-list-test--spaced 10 20)))
+    (beads-list--scale-stops s 1.5)
+    (should (equal (beads-list-test--stops s) '(15.0 30.0)))))
+
+(ert-deftest beads-list-test-scale-header-stop ()
+  "Scaling a header stop leaves its line-number offset alone."
+  (let ((s (propertize " " 'display
+                       '(space :align-to (+ header-line-indent-width 10)))))
+    (beads-list--scale-stops s 2.0)
+    (should (equal (beads-list-test--stops s)
+                   '((+ header-line-indent-width 20.0))))))
+
+(ert-deftest beads-list-test-scale-does-not-compound ()
+  "Rescaling starts from the original stops rather than compounding."
+  (let ((s (beads-list-test--spaced 10 20)))
+    (beads-list--scale-stops s 2.0)
+    (beads-list--scale-stops s 3.0)
+    (should (equal (beads-list-test--stops s) '(30.0 60.0)))
+    (beads-list--scale-stops s 1.0)
+    (should (equal (beads-list-test--stops s) '(10.0 20.0)))))
+
+(ert-deftest beads-list-test-scale-ignores-other-display ()
+  "Display properties that are not column stops are left alone."
+  (let ((s (concat (propertize "x" 'display "y")
+                   (propertize " " 'display '(space :width 3)))))
+    (beads-list--scale-stops s 2.0)
+    (should (equal (get-text-property 0 'display s) "y"))
+    (should (equal (get-text-property 1 'display s) '(space :width 3)))))
+
+(ert-deftest beads-list-test-scale-buffer-stops ()
+  "Scaling with a nil object acts on the current buffer."
+  (with-temp-buffer
+    (insert (beads-list-test--spaced 4 8))
+    (beads-list--scale-stops nil 2.0)
+    (should (equal (beads-list-test--stops nil) '(8.0 16.0)))))
+
+(ert-deftest beads-list-test-rescale-list-buffer ()
+  "Rescaling scales the rows and the in-buffer column header."
+  (let ((beads-autoupdate-enable nil) (beads-verbose nil))
+    (with-temp-buffer
+      (beads-list-mode)
+      (beads-list--render
+       '(((id . "a-1") (title . "Alpha") (status . "open")
+          (priority . 2) (issue_type . "task") (created_at . "2026-01-01T00:00:00Z"))
+         ((id . "a-2") (title . "Beta") (status . "closed")
+          (priority . 1) (issue_type . "bug") (created_at . "2026-01-02T00:00:00Z")))
+       nil t)
+      (let ((stops (beads-list-test--stops nil)))
+        ;; The fake header's stops carry the line-number offset.
+        (should (seq-some #'consp stops))
+        (should (seq-some #'numberp stops))
+        (cl-letf (((symbol-function 'beads-list--scale-ratio)
+                   (lambda () 2.0)))
+          (beads-list--rescale))
+        (should (equal (beads-list-test--stops nil)
+                       (beads-list-test--scale-expected stops 2.0)))
+        ;; A printed buffer is rescaled by the advice, from the original.
+        (cl-letf (((symbol-function 'beads-list--scale-ratio)
+                   (lambda () 3.0)))
+          (tabulated-list-print t))
+        (should (equal (beads-list-test--stops nil)
+                       (beads-list-test--scale-expected stops 3.0)))))))
+
+(ert-deftest beads-list-test-rescale-header-line ()
+  "Column stops in a header line made of strings are scaled too."
+  (with-temp-buffer
+    (beads-list-mode)
+    (setq header-line-format
+          (list "" (propertize " " 'display
+                               '(space :align-to (+ header-line-indent-width 5)))))
+    (cl-letf (((symbol-function 'beads-list--scale-ratio)
+               (lambda () 2.0)))
+      (beads-list--rescale))
+    (should (equal (beads-list-test--stops (nth 1 header-line-format))
+                   '((+ header-line-indent-width 10.0))))))
+
+(ert-deftest beads-list-test-rescale-installed-by-mode ()
+  "The mode rescales when the text scale changes and after printing."
+  (with-temp-buffer
+    (beads-list-mode)
+    (should (memq #'beads-list--rescale text-scale-mode-hook))
+    (should (advice-member-p #'beads-list--rescale 'tabulated-list-print))
+    (should (advice-member-p #'beads-list--rescale
+                             'tabulated-list-init-header))))
+
+(ert-deftest beads-list-test-rescale-outside-list-buffer ()
+  "Rescaling does nothing in a buffer not in `beads-list-mode'."
+  (with-temp-buffer
+    (insert (beads-list-test--spaced 4))
+    (cl-letf (((symbol-function 'beads-list--scale-ratio)
+               (lambda () 2.0)))
+      (beads-list--rescale))
+    (should (equal (beads-list-test--stops nil) '(4)))))
+
+(ert-deftest beads-list-test-unload-removes-scaling-advice ()
+  "Unloading removes the text-scaling advice."
+  (advice-add 'tabulated-list-print :after #'beads-list--rescale)
+  (advice-add 'tabulated-list-init-header :after #'beads-list--rescale)
+  (unwind-protect
+      (progn
+        (should-not (beads-list-unload-function))
+        (should-not (advice-member-p #'beads-list--rescale
+                                     'tabulated-list-print))
+        (should-not (advice-member-p #'beads-list--rescale
+                                     'tabulated-list-init-header)))
+    (advice-add 'tabulated-list-print :after #'beads-list--rescale)
+    (advice-add 'tabulated-list-init-header :after #'beads-list--rescale)))
 
 (provide 'beads-list-test)
 ;;; beads-list-test.el ends here

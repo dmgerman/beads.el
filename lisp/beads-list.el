@@ -33,6 +33,7 @@
 (require 'beads-faces)
 (require 'tabulated-list)
 (require 'seq)
+(require 'cl-lib)
 
 (declare-function beads-autoupdate-mode "beads-autoupdate")
 (declare-function beads-menu "beads-transient")
@@ -381,6 +382,87 @@ Ignore results if the originating buffer is gone or TOKEN is obsolete."
     (beads-autoupdate-mode -1))
   (message "Failed to fetch issues: %s" (error-message-string err)))
 
+;;; Text scaling
+
+;; `tabulated-list' lines its columns up with `(space :align-to N)'
+;; display specs, in the column header and in every row.  N counts the
+;; frame's canonical character width, which `text-scale-mode' does not
+;; change: the text grows but the column stops stay where they were.
+;; A cell that then runs past the next stop pushes the rest of its row
+;; to the right, and since cells differ in length every row ends up
+;; shifted by a different amount.  A face-relative unit such as
+;; `(N . default)' does not help, as it is not measured in characters
+;; of the scaled font.  So each stop is multiplied by the ratio of the
+;; buffer's character width to the frame's, keeping the unscaled stop
+;; in a text property of its own so that rescaling always starts from
+;; the original.
+
+(defun beads-list--scale-ratio ()
+  "Return the current buffer's character width over the frame's."
+  (/ (float (default-font-width)) (frame-char-width)))
+
+(defun beads-list--align-stop (spec)
+  "Return the unscaled column stop of the display SPEC, or nil.
+Rows carry `(space :align-to N)'; the column header carries
+`(space :align-to (+ OFFSET N))', OFFSET being the line-number
+indent, which needs no scaling."
+  (when (eq (car-safe spec) 'space)
+    (let ((stop (plist-get (cdr spec) :align-to)))
+      (cond ((numberp stop) stop)
+            ((and (eq (car-safe stop) '+) (numberp (nth 2 stop)))
+             (nth 2 stop))))))
+
+(defun beads-list--scaled-spec (spec base ratio)
+  "Return the display SPEC with its column stop set to BASE times RATIO."
+  (let ((stop (plist-get (cdr spec) :align-to)))
+    `(space :align-to ,(if (numberp stop)
+                           (* base ratio)
+                         `(+ ,(nth 1 stop) ,(* base ratio))))))
+
+(defun beads-list--scale-stops (object ratio)
+  "Scale every column stop in OBJECT by RATIO.
+OBJECT is a string, or nil for the current buffer."
+  (let ((end (if object (length object) (point-max))))
+    (cl-loop
+     for pos = (if object 0 (point-min))
+     then (next-single-property-change pos 'display object end)
+     while (< pos end)
+     do (let* ((spec (get-text-property pos 'display object))
+               (base (or (get-text-property pos 'beads-list-stop object)
+                         (beads-list--align-stop spec))))
+          (when (and base (beads-list--align-stop spec))
+            (add-text-properties
+             pos (next-single-property-change pos 'display object end)
+             (list 'display (beads-list--scaled-spec spec base ratio)
+                   'beads-list-stop base)
+             object))))))
+
+(defun beads-list--rescale (&rest _)
+  "Scale the column stops of the rows and the header to the text scale.
+Run from `text-scale-mode-hook', and after `tabulated-list-print'
+and `tabulated-list-init-header', which lay the stops out afresh.
+The column header is part of the buffer text, since the header line
+holds the statistics; a header line holding the columns is scaled
+as well.  A no-op in buffers not derived from `beads-list-mode'."
+  (when (derived-mode-p 'beads-list-mode)
+    (let ((ratio (beads-list--scale-ratio))
+          (inhibit-read-only t))
+      (with-silent-modifications
+        (beads-list--scale-stops nil ratio))
+      (when (consp header-line-format)
+        (seq-each (lambda (part)
+                    (when (stringp part)
+                      (beads-list--scale-stops part ratio)))
+                  header-line-format)
+        (force-mode-line-update)))))
+
+(defun beads-list-unload-function ()
+  "Remove the mode's advice, for `unload-feature'.
+Return nil so the rest of the unloading proceeds as usual."
+  (advice-remove 'tabulated-list-print #'beads-list--rescale)
+  (advice-remove 'tabulated-list-init-header #'beads-list--rescale)
+  nil)
+
 (define-derived-mode beads-list-mode tabulated-list-mode "Beads-List"
   "Major mode for displaying Beads issues in a table.
 
@@ -394,6 +476,14 @@ Ignore results if the originating buffer is gone or TOKEN is obsolete."
   (add-hook 'tabulated-list-revert-hook #'beads-list-refresh nil t)
   (add-hook 'kill-buffer-hook #'beads-list--cancel-refresh nil t)
   (add-hook 'change-major-mode-hook #'beads-list--cancel-refresh nil t)
+  ;; Keep the columns aligned under `text-scale-mode'; see "Text
+  ;; scaling".  Installed here rather than at load time, so that loading
+  ;; the package changes nothing outside it.  Adding the same advice
+  ;; again is a no-op, and `beads-list--rescale' acts only in buffers of
+  ;; this mode.
+  (advice-add 'tabulated-list-print :after #'beads-list--rescale)
+  (advice-add 'tabulated-list-init-header :after #'beads-list--rescale)
+  (add-hook 'text-scale-mode-hook #'beads-list--rescale nil t)
   (tabulated-list-init-header)
   (hl-line-mode 1)
   (beads-show-hint))
